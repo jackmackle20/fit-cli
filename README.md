@@ -21,11 +21,15 @@ uv pip install -e .
 
 ## Setup
 
+Generate a Personal API key in Garmin Connect Web: **Profile & Account → Settings → Personal API Key** (`GCDC_...`).
+
 ```bash
 fit init
 ```
 
-Enter your Garmin Connect email and password. OAuth tokens are stored in your system keychain (macOS Keychain, Linux Secret Service) — no secrets on disk.
+Paste your Personal API key when prompted. The key and its short-lived Bearer token are stored in your system keychain (macOS Keychain, Linux Secret Service) — no secrets on disk.
+
+You can also provide the key via the `GARMIN_API_KEY` environment variable (useful for scripts or CI).
 
 ## Usage
 
@@ -33,8 +37,13 @@ Enter your Garmin Connect email and password. OAuth tokens are stored in your sy
 # Sync last 7 days of data (activities, daily health, sleep, weight, FIT files)
 fit sync
 
-# Full historical sync (365 days)
+# Full historical sync (all activities + 365 days of daily health)
 fit sync --full
+
+# Fast backfill without downloading binary FIT files, or sync only one section
+fit sync --full --no-fit
+fit sync --only activities --no-fit
+fit sync --days 30 --only daily --force
 
 # Browse activities
 fit activities list
@@ -87,10 +96,10 @@ fit raw query "SELECT date, activity_type, duration_s, zone2_s FROM activities W
 
 | Command | Description |
 |---|---|
-| `fit init` | First-time setup — login to Garmin Connect |
-| `fit sync` | Sync data from Garmin Connect |
+| `fit init` | First-time setup — configure Garmin Personal API key |
+| `fit sync` | Sync data from Garmin Connect (`--full`, `--days`, `--since`, `--only`, `--no-fit`, `--force`) |
 | `fit config show` | View current configuration |
-| `fit config set KEY VALUE` | Set a config value (email, units) |
+| `fit config set KEY VALUE` | Set a config value (units, display_name) |
 | `fit activities list` | List activities with filters and aggregation |
 | `fit activities show ID` | Full detail for a single activity |
 | `fit summary [DATE]` | Daily health summary |
@@ -114,7 +123,7 @@ fit raw query "SELECT date, activity_type, duration_s, zone2_s FROM activities W
 Data is stored at `~/.garmin-cli/`:
 - `garmin.db` — SQLite database
 - `fit/` — FIT files (one zip per activity)
-- `config.json` — email and units preference (no secrets)
+- `config.json` — display name and units preference (no secrets)
 
 ## Claude Code Skill
 

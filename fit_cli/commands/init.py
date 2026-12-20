@@ -1,6 +1,9 @@
+import os
+from typing import Optional
+
 import typer
 
-from fit_cli.config import set_email, save_config, load_config
+from fit_cli.config import ENV_API_KEY, load_config, save_config, set_display_name
 from fit_cli.output import err_console
 
 app = typer.Typer(help="First-time setup")
@@ -8,40 +11,85 @@ app = typer.Typer(help="First-time setup")
 
 @app.callback(invoke_without_command=True)
 def init(
+    api_key: Optional[str] = typer.Option(
+        None,
+        "--api-key",
+        help="Garmin Connect Personal API key (GCDC_...)",
+    ),
+    units: Optional[str] = typer.Option(
+        None,
+        "--units",
+        help="Preferred units (metric or imperial)",
+    ),
     json_: bool = typer.Option(False, "--json", help="Output as JSON"),
 ):
-    """Set up Garmin CLI with your Garmin Connect credentials."""
-    from fit_cli.client import login
-    from fit_cli.output import print_output
+    """Set up fit-cli with your Garmin Connect Personal API key."""
+    from fit_cli.client import GarminAPIError, GarminAuthError, authenticate
+    from fit_cli.output import print_error, print_output
 
-    err_console.print("\n[bold]Garmin CLI Setup[/bold]\n")
+    if not json_:
+        err_console.print("\n[bold]fit-cli Setup (Garmin Connect Personal API)[/bold]\n")
+        err_console.print(
+            "[dim]Generate a key at Garmin Connect Web → Profile & Account → "
+            "Settings → Personal API Key.[/dim]\n"
+        )
 
-    email = typer.prompt("Garmin Connect email")
-    password = typer.prompt("Garmin Connect password", hide_input=True)
+    if not api_key:
+        env_key = os.environ.get(ENV_API_KEY, "").strip()
+        if env_key and not json_:
+            use_env = typer.confirm(
+                f"Found {ENV_API_KEY} in environment. Store it in keyring?",
+                default=True,
+            )
+            if use_env:
+                api_key = env_key
+        if not api_key:
+            api_key = typer.prompt("Garmin Personal API key (GCDC_...)", hide_input=True)
 
-    err_console.print("\n[dim]Logging in to Garmin Connect...[/dim]")
-
-    try:
-        garmin = login(email, password)
-    except Exception as e:
-        from fit_cli.output import print_error
-        print_error(f"Login failed: {e}", json_)
+    api_key = api_key.strip()
+    if not api_key:
+        print_error("API key cannot be empty.", json_)
         return
 
-    set_email(email)
-    display_name = garmin.display_name
-    err_console.print(f"[green]✓[/green] Logged in as [bold]{display_name}[/bold]")
+    if not api_key.startswith("GCDC_") and not json_:
+        err_console.print(
+            "[yellow]Warning:[/yellow] Garmin Personal API keys normally start with 'GCDC_'."
+        )
 
-    # Ask about units
-    units = typer.prompt("Preferred units", default="metric", type=str)
+    if not json_:
+        err_console.print("\n[dim]Verifying Personal API key with Garmin Connect...[/dim]")
+
+    try:
+        _, settings = authenticate(api_key)
+    except (GarminAuthError, GarminAPIError) as e:
+        print_error(f"Authentication failed: {e}", json_)
+        return
+    except Exception as e:
+        print_error(f"Authentication failed: {e}", json_)
+        return
+
+    display_name = settings.get("displayName") or "Garmin User"
+    set_display_name(display_name)
+    if not json_:
+        err_console.print(f"[green]✓[/green] Authenticated ([bold]{display_name}[/bold])")
+
+    garmin_units = settings.get("measurementSystem")
+    default_units = "imperial" if garmin_units and "statute" in garmin_units.lower() else "metric"
+
+    if not units:
+        if json_:
+            units = default_units
+        else:
+            units = typer.prompt("Preferred units (metric/imperial)", default=default_units, type=str)
+
     cfg = load_config()
     cfg["units"] = units
     save_config(cfg)
 
-    data = {"email": email, "display_name": display_name, "units": units}
+    data = {"display_name": display_name, "units": units, "auth": "personal_api_key"}
 
     def rich_fn(d, c):
-        c.print(f"\n[green]✓[/green] Setup complete!")
-        c.print(f"  Run [bold]fit sync[/bold] to fetch your data.")
+        c.print("\n[green]✓[/green] Setup complete! Key stored in system keyring.")
+        c.print("  Run [bold]fit sync[/bold] to fetch your data.")
 
     print_output(data, json_mode=json_, rich_fn=rich_fn)

@@ -1,25 +1,38 @@
 from datetime import date, timedelta
+import json
 from typing import Optional
 
 import typer
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
-import json
-
 from fit_cli.client import (
-    require_client, fetch_activities, fetch_daily_summary,
-    fetch_heart_rate, fetch_sleep, fetch_stress,
-    fetch_body_battery, fetch_weight, fetch_hrv, fetch_user_settings,
+    GarminAPIError,
+    GarminAuthError,
     download_fit,
+    fetch_activities,
+    fetch_body_battery,
+    fetch_daily_summary,
+    fetch_heart_rate,
+    fetch_hrv,
+    fetch_sleep,
+    fetch_weight,
+    require_client,
 )
 from fit_cli.config import FIT_DIR
 from fit_cli.db import (
-    get_connection, create_schema, upsert_activity, upsert_daily_summary,
-    upsert_sleep, upsert_weight, set_sync_state, upsert_user_profile,
+    create_schema,
+    get_connection,
+    set_sync_state,
+    upsert_activity,
+    upsert_daily_summary,
+    upsert_sleep,
+    upsert_weight,
 )
-from fit_cli.output import print_output, err_console
+from fit_cli.output import err_console, print_error, print_output
 
 app = typer.Typer(help="Sync data from Garmin Connect")
+
+VALID_SECTIONS = {"activities", "daily", "weight"}
 
 
 def _get_existing_activity_ids(conn) -> set:
@@ -34,21 +47,36 @@ def _get_existing_daily_dates(conn) -> set:
     return {r["date"] for r in rows}
 
 
-def _sync_activities(garmin, conn, start: date, end: date, progress, task) -> int:
+def _sync_activities(
+    client,
+    conn,
+    start: Optional[date],
+    end: Optional[date],
+    progress,
+    task,
+    *,
+    download_fits: bool = True,
+    force: bool = False,
+) -> int:
     """Sync activities from Garmin Connect."""
-    progress.update(task, description="[cyan]Syncing activities...")
+    progress.update(task, description="[cyan]Fetching activity list...")
     existing_ids = _get_existing_activity_ids(conn)
-    activities = fetch_activities(garmin, start, end)
-    count = 0
-    skipped = 0
-    for act in activities:
-        garmin_id = act.get("activityId")
-        if not garmin_id:
-            continue
+    activities = fetch_activities(client, start, end)
 
-        if garmin_id in existing_ids:
-            skipped += 1
-            continue
+    to_process = [
+        act
+        for act in activities
+        if act.get("activityId") and (force or act["activityId"] not in existing_ids)
+    ]
+
+    count = 0
+    total = len(to_process)
+    for idx, act in enumerate(to_process, start=1):
+        garmin_id = act["activityId"]
+        progress.update(
+            task,
+            description=f"[cyan]Syncing activities ({idx}/{total})...",
+        )
 
         start_time = act.get("startTimeLocal", "")
         act_date = start_time[:10] if start_time else None
@@ -103,102 +131,209 @@ def _sync_activities(garmin, conn, start: date, end: date, progress, task) -> in
         }
         upsert_activity(conn, row)
 
-        # Download FIT file if we don't have it yet
-        fit_path = FIT_DIR / f"{garmin_id}.zip"
-        if not fit_path.exists():
-            FIT_DIR.mkdir(parents=True, exist_ok=True)
-            fit_data = download_fit(garmin, garmin_id)
-            if fit_data:
-                fit_path.write_bytes(fit_data)
+        if download_fits:
+            fit_path = FIT_DIR / f"{garmin_id}.zip"
+            if not fit_path.exists():
+                FIT_DIR.mkdir(parents=True, exist_ok=True)
+                fit_data = download_fit(client, garmin_id)
+                if fit_data:
+                    fit_path.write_bytes(fit_data)
 
         count += 1
     conn.commit()
     return count
 
 
-def _sync_daily(garmin, conn, start: date, end: date, progress, task) -> int:
-    """Sync daily summaries, sleep, stress, body battery, HRV."""
+def _fetch_body_battery_map(client, start: date, end: date) -> dict[str, dict]:
+    """Fetch body battery reports in <=30-day chunks, keyed by YYYY-MM-DD."""
+    bb_by_day: dict[str, dict] = {}
+    chunk_start = start
+    while chunk_start <= end:
+        chunk_end = min(chunk_start + timedelta(days=29), end)
+        reports = fetch_body_battery(client, chunk_start, chunk_end)
+        if isinstance(reports, list):
+            for entry in reports:
+                if isinstance(entry, dict) and entry.get("date"):
+                    bb_by_day[entry["date"]] = entry
+        chunk_start = chunk_end + timedelta(days=1)
+    return bb_by_day
+
+
+def _extract_avg_hr(hr: dict) -> Optional[int]:
+    """Extract or compute daily average HR from dailyHeartRate response."""
+    direct = hr.get("averageHeartRate")
+    if isinstance(direct, (int, float)) and direct > 0:
+        return round(direct)
+    values = hr.get("heartRateValues")
+    if isinstance(values, list):
+        valid = [
+            v[1]
+            for v in values
+            if isinstance(v, (list, tuple))
+            and len(v) >= 2
+            and isinstance(v[1], (int, float))
+            and v[1] > 0
+        ]
+        if valid:
+            return round(sum(valid) / len(valid))
+    return None
+
+
+def _extract_bb_levels(bb_entry: dict) -> list[int]:
+    """Extract numeric body battery levels from a daily report entry."""
+    arr = bb_entry.get("bodyBatteryValuesArray")
+    if isinstance(arr, list):
+        return [
+            int(v[1])
+            for v in arr
+            if isinstance(v, (list, tuple))
+            and len(v) >= 2
+            and isinstance(v[1], (int, float))
+        ]
+    return []
+
+
+def _parse_sleep(sleep_data: dict) -> Optional[dict]:
+    """Normalize Personal API flat dailySleep (or nested dailySleepDTO)."""
+    if not isinstance(sleep_data, dict) or not sleep_data:
+        return None
+    dto = sleep_data.get("dailySleepDTO")
+    src = dto if isinstance(dto, dict) else sleep_data
+
+    duration_s = src.get("sleepTimeSeconds")
+    if duration_s is None:
+        duration_s = src.get("sleepTimeInSeconds")
+
+    scores = src.get("sleepScores")
+    score = None
+    if isinstance(scores, dict):
+        overall = scores.get("overall")
+        if isinstance(overall, dict):
+            score = overall.get("value")
+
+    if duration_s is None and not any(
+        src.get(k) for k in ("deepSleepSeconds", "lightSleepSeconds", "remSleepSeconds")
+    ):
+        return None
+
+    return {
+        "sleep_start": src.get("sleepStartTimestampLocal"),
+        "sleep_end": src.get("sleepEndTimestampLocal"),
+        "duration_s": duration_s,
+        "deep_s": src.get("deepSleepSeconds"),
+        "light_s": src.get("lightSleepSeconds"),
+        "rem_s": src.get("remSleepSeconds"),
+        "awake_s": src.get("awakeSleepSeconds"),
+        "score": score,
+    }
+
+
+def _non_negative(val) -> Optional[int]:
+    if isinstance(val, (int, float)) and val >= 0:
+        return round(val)
+    return None
+
+
+def _sync_daily(
+    client,
+    conn,
+    start: date,
+    end: date,
+    progress,
+    task,
+    *,
+    force: bool = False,
+) -> int:
+    """Sync daily summaries, heart rate, sleep, stress, body battery, HRV."""
     existing_dates = _get_existing_daily_dates(conn)
-    count = 0
+    today = date.today()
+    always_refresh = {
+        today.strftime("%Y-%m-%d"),
+        (today - timedelta(days=1)).strftime("%Y-%m-%d"),
+    }
+
+    days_to_sync: list[date] = []
     current = start
     while current <= end:
         day_str = current.strftime("%Y-%m-%d")
+        if force or day_str not in existing_dates or day_str in always_refresh:
+            days_to_sync.append(current)
+        current += timedelta(days=1)
 
-        if day_str in existing_dates:
-            current += timedelta(days=1)
-            continue
+    if not days_to_sync:
+        return 0
 
+    progress.update(task, description="[cyan]Fetching body battery reports...")
+    bb_by_day = _fetch_body_battery_map(client, days_to_sync[0], days_to_sync[-1])
+
+    count = 0
+    for day in days_to_sync:
+        day_str = day.strftime("%Y-%m-%d")
         progress.update(task, description=f"[cyan]Syncing daily data: {day_str}...")
 
-        # Daily stats
-        stats = fetch_daily_summary(garmin, current)
-        hr = fetch_heart_rate(garmin, current)
-        stress = fetch_stress(garmin, current)
-        bb = fetch_body_battery(garmin, current)
-        hrv = fetch_hrv(garmin, current)
+        stats = fetch_daily_summary(client, day)
+        hr = fetch_heart_rate(client, day)
+        sleep_data = fetch_sleep(client, day)
+        hrv = fetch_hrv(client, day)
+        bb = bb_by_day.get(day_str)
 
-        row = {"date": day_str}
-        if stats:
+        row: dict = {"date": day_str}
+
+        if isinstance(stats, dict):
             row["steps"] = stats.get("totalSteps")
             row["distance_m"] = stats.get("totalDistanceMeters")
             row["calories_total"] = stats.get("totalKilocalories")
             row["calories_active"] = stats.get("activeKilocalories")
-            row["floors_climbed"] = stats.get("floorsAscended")
-            row["intensity_minutes"] = (
-                (stats.get("moderateIntensityMinutes") or 0) +
-                (stats.get("vigorousIntensityMinutes") or 0)
+            row["floors_climbed"] = (
+                round(stats["floorsAscended"])
+                if isinstance(stats.get("floorsAscended"), (int, float))
+                else None
             )
+            mod = stats.get("moderateIntensityMinutes")
+            vig = stats.get("vigorousIntensityMinutes")
+            if mod is not None or vig is not None:
+                row["intensity_minutes"] = (mod or 0) + (vig or 0)
 
-        if hr:
-            row["resting_hr"] = hr.get("restingHeartRate")
-            row["avg_hr"] = hr.get("averageHeartRate") if isinstance(hr.get("averageHeartRate"), int) else None
-            row["max_hr"] = hr.get("maxHeartRate")
+            row["resting_hr"] = stats.get("restingHeartRate")
+            row["max_hr"] = stats.get("maxHeartRate")
+            row["avg_stress"] = _non_negative(stats.get("averageStressLevel"))
+            row["max_stress"] = _non_negative(stats.get("maxStressLevel"))
+            row["body_battery_high"] = stats.get("bodyBatteryHighestValue")
+            row["body_battery_low"] = stats.get("bodyBatteryLowestValue")
 
-        if stress:
-            row["avg_stress"] = stress.get("averageStressLevel")
-            row["max_stress"] = stress.get("maxStressLevel")
+        if isinstance(hr, dict):
+            if hr.get("restingHeartRate") is not None:
+                row["resting_hr"] = hr.get("restingHeartRate")
+            avg_hr = _extract_avg_hr(hr)
+            if avg_hr is not None:
+                row["avg_hr"] = avg_hr
+            if hr.get("maxHeartRate") is not None:
+                row["max_hr"] = hr.get("maxHeartRate")
 
-        if bb and isinstance(bb, list) and len(bb) > 0:
-            values = [b.get("bodyBatteryLevel", 0) for b in bb if isinstance(b, dict) and b.get("bodyBatteryLevel")]
-            if values:
-                row["body_battery_high"] = max(values)
-                row["body_battery_low"] = min(values)
+        if bb and (row.get("body_battery_high") is None or row.get("body_battery_low") is None):
+            levels = _extract_bb_levels(bb)
+            if levels:
+                row["body_battery_high"] = max(levels)
+                row["body_battery_low"] = min(levels)
 
-        if hrv:
-            summary = hrv.get("hrvSummary", {}) if isinstance(hrv, dict) else {}
-            if summary:
+        if isinstance(hrv, dict):
+            summary = hrv.get("hrvSummary")
+            if isinstance(summary, dict):
                 row["hrv_value"] = summary.get("lastNightAvg") or summary.get("weeklyAvg")
 
-        # Sleep
-        sleep_data = fetch_sleep(garmin, current)
-        if sleep_data:
-            daily_sleep = sleep_data.get("dailySleepDTO", {}) if isinstance(sleep_data, dict) else {}
-            if daily_sleep:
-                row["sleep_score"] = daily_sleep.get("sleepScores", {}).get("overall", {}).get("value") if isinstance(daily_sleep.get("sleepScores"), dict) else None
-                dur = daily_sleep.get("sleepTimeInSeconds")
-                row["sleep_duration_s"] = dur
+        parsed_sleep = _parse_sleep(sleep_data) if sleep_data else None
+        if parsed_sleep:
+            row["sleep_score"] = parsed_sleep.get("score")
+            row["sleep_duration_s"] = parsed_sleep.get("duration_s")
+            upsert_sleep(conn, {"date": day_str, **parsed_sleep})
+        elif isinstance(stats, dict) and stats.get("sleepingSeconds"):
+            row["sleep_duration_s"] = stats.get("sleepingSeconds")
 
-                sleep_row = {
-                    "date": day_str,
-                    "sleep_start": daily_sleep.get("sleepStartTimestampLocal"),
-                    "sleep_end": daily_sleep.get("sleepEndTimestampLocal"),
-                    "duration_s": dur,
-                    "deep_s": daily_sleep.get("deepSleepSeconds"),
-                    "light_s": daily_sleep.get("lightSleepSeconds"),
-                    "rem_s": daily_sleep.get("remSleepSeconds"),
-                    "awake_s": daily_sleep.get("awakeSleepSeconds"),
-                    "score": row.get("sleep_score"),
-                }
-                upsert_sleep(conn, sleep_row)
-
-        # Store all raw API responses for this day
         raw = {}
         if stats:
             raw["stats"] = stats
         if hr:
             raw["heart_rate"] = hr
-        if stress:
-            raw["stress"] = stress
         if bb:
             raw["body_battery"] = bb
         if hrv:
@@ -209,31 +344,51 @@ def _sync_daily(garmin, conn, start: date, end: date, progress, task) -> int:
 
         upsert_daily_summary(conn, row)
         count += 1
-        current += timedelta(days=1)
 
     conn.commit()
     return count
 
 
-def _sync_weight(garmin, conn, start: date, end: date, progress, task) -> int:
+def _sync_weight(client, conn, start: date, end: date, progress, task) -> int:
     """Sync weight data."""
     progress.update(task, description="[cyan]Syncing weight data...")
-    data = fetch_weight(garmin, start, end)
-    if not data:
+    data = fetch_weight(client, start, end)
+    if not isinstance(data, dict):
         return 0
 
-    entries = data.get("dateWeightList", []) if isinstance(data, dict) else []
+    entries: list[dict] = []
+    # Personal API format: dailyWeightSummaries[].latestWeight
+    for summary in data.get("dailyWeightSummaries") or []:
+        if not isinstance(summary, dict):
+            continue
+        latest = summary.get("latestWeight")
+        if isinstance(latest, dict):
+            entries.append(latest)
+        elif summary.get("summaryDate") and summary.get("maxWeight"):
+            entries.append(
+                {
+                    "calendarDate": summary["summaryDate"],
+                    "weight": summary["maxWeight"],
+                }
+            )
+
+    # Fallback format: dateWeightList
+    if not entries and isinstance(data.get("dateWeightList"), list):
+        entries = [e for e in data["dateWeightList"] if isinstance(e, dict)]
+
     count = 0
     for entry in entries:
-        day_ts = entry.get("calendarDate")
-        if not day_ts:
+        day_str = entry.get("calendarDate")
+        if not day_str:
             continue
+        weight_g = entry.get("weight")
+        muscle_g = entry.get("muscleMass")
         row = {
-            "date": day_ts,
-            "weight_kg": round(entry.get("weight", 0) / 1000, 2) if entry.get("weight") else None,
+            "date": day_str,
+            "weight_kg": round(weight_g / 1000, 2) if weight_g else None,
             "bmi": entry.get("bmi"),
             "body_fat_pct": entry.get("bodyFat"),
-            "muscle_mass_kg": round(entry.get("muscleMass", 0) / 1000, 2) if entry.get("muscleMass") else None,
+            "muscle_mass_kg": round(muscle_g / 1000, 2) if muscle_g else None,
         }
         upsert_weight(conn, row)
         count += 1
@@ -241,75 +396,113 @@ def _sync_weight(garmin, conn, start: date, end: date, progress, task) -> int:
     return count
 
 
-def _sync_profile(garmin, conn, progress, task):
-    """Sync user profile and HR zones."""
-    progress.update(task, description="[cyan]Syncing profile...")
-    settings = fetch_user_settings(garmin)
-    if not settings:
-        return
-
-    hr_zones = settings.get("userData", {}).get("heartRateZones") if isinstance(settings, dict) else None
-    if not hr_zones:
-        return
-
-    max_hr = settings.get("userData", {}).get("maxHeartRate")
-    profile = {"max_hr": max_hr}
-
-    if isinstance(hr_zones, list):
-        for zone in hr_zones:
-            zn = zone.get("zoneNumber")
-            ceiling = zone.get("zoneCeiling")
-            if zn and ceiling and 1 <= zn <= 4:
-                profile[f"zone{zn}_ceiling"] = ceiling
-
-    upsert_user_profile(conn, profile)
-    conn.commit()
-
-
 @app.callback(invoke_without_command=True)
 def sync(
     days: int = typer.Option(7, "--days", help="Number of days to sync (default: 7)"),
-    full: bool = typer.Option(False, "--full", help="Full sync (all history, skips existing data)"),
+    full: bool = typer.Option(
+        False,
+        "--full",
+        help="Full sync (all activity history + 365 days of daily/weight data)",
+    ),
     since: Optional[str] = typer.Option(None, "--since", help="Sync from this date (YYYY-MM-DD)"),
+    only: Optional[str] = typer.Option(
+        None,
+        "--only",
+        help="Comma-separated sections to sync: activities,daily,weight",
+    ),
+    no_fit: bool = typer.Option(
+        False,
+        "--no-fit",
+        help="Skip downloading binary FIT files for activities",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Re-sync already cached activities/days in range",
+    ),
     json_: bool = typer.Option(False, "--json", help="Output as JSON"),
     db: Optional[str] = typer.Option(None, "--db", help="Path to SQLite DB"),
 ):
-    garmin = require_client(json_)
+    sections = VALID_SECTIONS
+    if only:
+        requested = {s.strip().lower() for s in only.split(",") if s.strip()}
+        invalid = requested - VALID_SECTIONS
+        if invalid:
+            print_error(
+                f"Invalid --only section(s): {', '.join(sorted(invalid))}. "
+                f"Choose from: {', '.join(sorted(VALID_SECTIONS))}.",
+                json_,
+            )
+            return
+        sections = requested
+
+    client = require_client(json_)
     conn = get_connection(db)
     create_schema(conn)
 
     end = date.today()
-
     if since:
         start = date.fromisoformat(since)
+        activity_start: Optional[date] = start
+        activity_end: Optional[date] = end
     elif full:
-        # Go back ~5 years — Garmin accounts rarely have more than that
-        start = end - timedelta(days=365 * 5)
+        # Activities paginate all history; daily/weight go back 365 days by default
+        start = end - timedelta(days=365)
+        activity_start = None
+        activity_end = None
     else:
         start = end - timedelta(days=days)
+        activity_start = start
+        activity_end = end
 
-    results = {}
+    results = {"activities": 0, "daily": 0, "weight": 0}
 
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        console=err_console,
-        disable=json_,
-    ) as progress:
-        task = progress.add_task("[cyan]Starting sync...", total=None)
+    try:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=err_console,
+            disable=json_,
+        ) as progress:
+            task = progress.add_task("[cyan]Starting sync...", total=None)
 
-        _sync_profile(garmin, conn, progress, task)
-        results["activities"] = _sync_activities(garmin, conn, start, end, progress, task)
-        results["daily"] = _sync_daily(garmin, conn, start, end, progress, task)
-        results["weight"] = _sync_weight(garmin, conn, start, end, progress, task)
+            if "activities" in sections:
+                results["activities"] = _sync_activities(
+                    client,
+                    conn,
+                    activity_start,
+                    activity_end,
+                    progress,
+                    task,
+                    download_fits=not no_fit,
+                    force=force,
+                )
+            if "daily" in sections:
+                results["daily"] = _sync_daily(
+                    client,
+                    conn,
+                    start,
+                    end,
+                    progress,
+                    task,
+                    force=force,
+                )
+            if "weight" in sections:
+                weight_start = start if not full else end - timedelta(days=365 * 5)
+                results["weight"] = _sync_weight(client, conn, weight_start, end, progress, task)
 
-        set_sync_state(conn, "last_sync", end.strftime("%Y-%m-%d"))
-        conn.commit()
+            set_sync_state(conn, "last_sync", end.strftime("%Y-%m-%d"))
+            conn.commit()
+    except (GarminAuthError, GarminAPIError) as e:
+        print_error(str(e), json_)
+        return
 
-    total_days = (end - start).days
+    total_days = (end - start).days + 1
     data = {
         "start": start.strftime("%Y-%m-%d"),
         "end": end.strftime("%Y-%m-%d"),
+        "full": full,
+        "sections": sorted(sections),
         "total_days": total_days,
         "activities_synced": results["activities"],
         "days_synced": results["daily"],
@@ -317,9 +510,13 @@ def sync(
     }
 
     def rich_fn(d, c):
-        c.print(f"\n[green]✓[/green] Sync complete ({d['start']} to {d['end']})")
-        c.print(f"  Activities : [bold]{d['activities_synced']}[/bold] new")
-        c.print(f"  Days       : [bold]{d['days_synced']}[/bold] new (of {d['total_days']} in range)")
-        c.print(f"  Weight     : [bold]{d['weight_entries']}[/bold] entries")
+        range_label = "all history" if d["full"] and "activities" in sections else f"{d['start']} to {d['end']}"
+        c.print(f"\n[green]✓[/green] Sync complete ({range_label})")
+        if "activities" in sections:
+            c.print(f"  Activities : [bold]{d['activities_synced']}[/bold] synced")
+        if "daily" in sections:
+            c.print(f"  Days       : [bold]{d['days_synced']}[/bold] synced (of {d['total_days']} in range)")
+        if "weight" in sections:
+            c.print(f"  Weight     : [bold]{d['weight_entries']}[/bold] entries")
 
     print_output(data, json_mode=json_, rich_fn=rich_fn)

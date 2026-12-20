@@ -5,9 +5,9 @@ You have access to the `fit` CLI tool for querying Garmin Connect health and fit
 ## Available Commands
 
 ### Sync & Setup
-- `fit init` — First-time login to Garmin Connect
-- `fit sync --days N` — Sync last N days (default 7, `--full` for 365)
-- `fit config show` — View current config
+- `fit init` — Configure Garmin Connect Personal API key (`GCDC_...`, stored in system keyring; `GARMIN_API_KEY` env var also supported)
+- `fit sync --days N` — Sync last N days (default 7; `--full` for all activities + 365 days daily; `--no-fit` to skip FIT zips; `--only activities|daily|weight`; `--force` to refresh cached rows)
+- `fit config show` — View current config and API key status
 
 ### Browsing
 - `fit activities list` — List activities
@@ -31,7 +31,7 @@ You have access to the `fit` CLI tool for querying Garmin Connect health and fit
 ## Database Schema
 
 ### activities
-Key columns: `fit_id`, `activity_type`, `name`, `date`, `start_time`, `duration_s`, `elapsed_duration_s`, `moving_duration_s`, `distance_m`, `avg_speed`, `max_speed`, `elevation_gain`, `elevation_loss`, `min_elevation`, `max_elevation`, `avg_elevation`, `max_vertical_speed`, `avg_hr`, `max_hr`, `calories`, `bmr_calories`, `zone1_s`, `zone2_s`, `zone3_s`, `zone4_s`, `zone5_s`, `min_temperature`, `max_temperature`, `start_latitude`, `start_longitude`, `end_latitude`, `end_longitude`, `location_name`, `lap_count`, `raw_json`
+Key columns: `garmin_id`, `activity_type`, `name`, `date`, `start_time`, `duration_s`, `elapsed_duration_s`, `moving_duration_s`, `distance_m`, `avg_speed`, `max_speed`, `elevation_gain`, `elevation_loss`, `min_elevation`, `max_elevation`, `avg_elevation`, `max_vertical_speed`, `avg_hr`, `max_hr`, `calories`, `bmr_calories`, `zone1_s`, `zone2_s`, `zone3_s`, `zone4_s`, `zone5_s`, `min_temperature`, `max_temperature`, `start_latitude`, `start_longitude`, `end_latitude`, `end_longitude`, `location_name`, `lap_count`, `raw_json`
 
 ### daily_summary
 Key columns: `date`, `steps`, `distance_m`, `calories_total`, `calories_active`, `floors_climbed`, `intensity_minutes`, `resting_hr`, `avg_hr`, `max_hr`, `avg_stress`, `max_stress`, `body_battery_high`, `body_battery_low`, `sleep_score`, `sleep_duration_s`, `hrv_value`, `raw_json`
@@ -66,15 +66,15 @@ There are three levels of detail:
 
 Weekly cycling zone 2 time:
 ```
-garmin raw query "SELECT strftime('%Y-W%W', date) as week, ROUND(SUM(zone2_s)/3600.0, 1) as z2_hours FROM activities WHERE activity_type='cycling' GROUP BY week ORDER BY week DESC LIMIT 8"
+fit raw query "SELECT strftime('%Y-W%W', date) as week, ROUND(SUM(zone2_s)/3600.0, 1) as z2_hours FROM activities WHERE activity_type='cycling' GROUP BY week ORDER BY week DESC LIMIT 8"
 ```
 
 Best resting HR days this month:
 ```
-garmin raw query "SELECT date, resting_hr FROM daily_summary WHERE date >= date('now', 'start of month') AND resting_hr IS NOT NULL ORDER BY resting_hr ASC LIMIT 5"
+fit raw query "SELECT date, resting_hr FROM daily_summary WHERE date >= date('now', 'start of month') AND resting_hr IS NOT NULL ORDER BY resting_hr ASC LIMIT 5"
 ```
 
 Activity with most elevation gain:
 ```
-garmin raw query "SELECT name, date, activity_type, elevation_gain FROM activities ORDER BY elevation_gain DESC LIMIT 5"
+fit raw query "SELECT name, date, activity_type, elevation_gain FROM activities ORDER BY elevation_gain DESC LIMIT 5"
 ```

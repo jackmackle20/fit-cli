@@ -1,12 +1,19 @@
 import json
+import os
 from pathlib import Path
 from typing import Optional
+
+import keyring
 
 APP_DIR = Path.home() / ".garmin-cli"
 DB_PATH = APP_DIR / "garmin.db"
 FIT_DIR = APP_DIR / "fit"
 CONFIG_PATH = APP_DIR / "config.json"
+
 KEYRING_SERVICE = "garmin-cli"
+KEYRING_API_KEY_ACCOUNT = "personal_api_key"
+KEYRING_TOKEN_ACCOUNT = "personal_api_token"
+ENV_API_KEY = "GARMIN_API_KEY"
 
 
 def _ensure_app_dir():
@@ -28,13 +35,64 @@ def save_config(cfg: dict):
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
 
 
-def get_email() -> Optional[str]:
-    return load_config().get("email")
+def get_api_key() -> Optional[str]:
+    """Return Personal API key from GARMIN_API_KEY env var or system keyring."""
+    env_key = os.environ.get(ENV_API_KEY, "").strip()
+    if env_key:
+        return env_key
+    try:
+        stored = keyring.get_password(KEYRING_SERVICE, KEYRING_API_KEY_ACCOUNT)
+        return stored.strip() if stored else None
+    except Exception:
+        return None
 
 
-def set_email(email: str):
+def get_api_key_source() -> Optional[str]:
+    """Return where the API key is loaded from ('env', 'keyring', or None)."""
+    if os.environ.get(ENV_API_KEY, "").strip():
+        return "env"
+    try:
+        if keyring.get_password(KEYRING_SERVICE, KEYRING_API_KEY_ACCOUNT):
+            return "keyring"
+    except Exception:
+        pass
+    return None
+
+
+def set_api_key(api_key: str):
+    """Store Personal API key in system keyring and clear any cached Bearer token."""
+    keyring.set_password(KEYRING_SERVICE, KEYRING_API_KEY_ACCOUNT, api_key.strip())
+    clear_cached_token()
+
+
+def get_cached_token() -> Optional[str]:
+    try:
+        return keyring.get_password(KEYRING_SERVICE, KEYRING_TOKEN_ACCOUNT)
+    except Exception:
+        return None
+
+
+def set_cached_token(token: str):
+    try:
+        keyring.set_password(KEYRING_SERVICE, KEYRING_TOKEN_ACCOUNT, token)
+    except Exception:
+        pass
+
+
+def clear_cached_token():
+    try:
+        keyring.delete_password(KEYRING_SERVICE, KEYRING_TOKEN_ACCOUNT)
+    except Exception:
+        pass
+
+
+def get_display_name() -> Optional[str]:
+    return load_config().get("display_name")
+
+
+def set_display_name(display_name: str):
     cfg = load_config()
-    cfg["email"] = email
+    cfg["display_name"] = display_name
     save_config(cfg)
 
 
@@ -43,4 +101,4 @@ def get_units() -> str:
 
 
 def is_initialized() -> bool:
-    return CONFIG_PATH.exists() and get_email() is not None
+    return get_api_key() is not None

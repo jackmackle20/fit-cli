@@ -4,12 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fit-cli"
-version = "0.1.2"
+version = "0.2.0"
 description = "Garmin Connect data fetcher, cache, and analyzer"
 requires-python = ">=3.11"
 dependencies = [
     "typer[all]>=0.12",
-    "garminconnect>=0.2.25",
     "keyring>=25.0",
     "fitparse>=0.0.12",
 ]
