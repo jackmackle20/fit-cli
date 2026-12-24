@@ -97,7 +97,7 @@ fit raw query "SELECT date, activity_type, duration_s, zone2_s FROM activities W
 | Command | Description |
 |---|---|
 | `fit init` | First-time setup — configure Garmin Personal API key |
-| `fit sync` | Sync data from Garmin Connect (`--full`, `--days`, `--since`, `--only`, `--no-fit`, `--force`) |
+| `fit sync` | Sync data from Garmin Connect (`--full`, `--days`, `--since`, `--only`, `--no-fit`, `--force`, `--workers`) |
 | `fit config show` | View current configuration |
 | `fit config set KEY VALUE` | Set a config value (units, display_name) |
 | `fit activities list` | List activities with filters and aggregation |

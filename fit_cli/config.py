@@ -3,9 +3,8 @@ import os
 from pathlib import Path
 from typing import Optional
 
-import keyring
-
-APP_DIR = Path.home() / ".garmin-cli"
+_DATA_DIR_ENV = os.environ.get("FIT_DATA_DIR", "").strip()
+APP_DIR = Path(_DATA_DIR_ENV).expanduser() if _DATA_DIR_ENV else Path.home() / ".garmin-cli"
 DB_PATH = APP_DIR / "garmin.db"
 FIT_DIR = APP_DIR / "fit"
 CONFIG_PATH = APP_DIR / "config.json"
@@ -41,6 +40,8 @@ def get_api_key() -> Optional[str]:
     if env_key:
         return env_key
     try:
+        import keyring
+
         stored = keyring.get_password(KEYRING_SERVICE, KEYRING_API_KEY_ACCOUNT)
         return stored.strip() if stored else None
     except Exception:
@@ -52,6 +53,8 @@ def get_api_key_source() -> Optional[str]:
     if os.environ.get(ENV_API_KEY, "").strip():
         return "env"
     try:
+        import keyring
+
         if keyring.get_password(KEYRING_SERVICE, KEYRING_API_KEY_ACCOUNT):
             return "keyring"
     except Exception:
@@ -61,12 +64,16 @@ def get_api_key_source() -> Optional[str]:
 
 def set_api_key(api_key: str):
     """Store Personal API key in system keyring and clear any cached Bearer token."""
+    import keyring
+
     keyring.set_password(KEYRING_SERVICE, KEYRING_API_KEY_ACCOUNT, api_key.strip())
     clear_cached_token()
 
 
 def get_cached_token() -> Optional[str]:
     try:
+        import keyring
+
         return keyring.get_password(KEYRING_SERVICE, KEYRING_TOKEN_ACCOUNT)
     except Exception:
         return None
@@ -74,6 +81,8 @@ def get_cached_token() -> Optional[str]:
 
 def set_cached_token(token: str):
     try:
+        import keyring
+
         keyring.set_password(KEYRING_SERVICE, KEYRING_TOKEN_ACCOUNT, token)
     except Exception:
         pass
@@ -81,6 +90,8 @@ def set_cached_token(token: str):
 
 def clear_cached_token():
     try:
+        import keyring
+
         keyring.delete_password(KEYRING_SERVICE, KEYRING_TOKEN_ACCOUNT)
     except Exception:
         pass

@@ -6,7 +6,7 @@ You have access to the `fit` CLI tool for querying Garmin Connect health and fit
 
 ### Sync & Setup
 - `fit init` — Configure Garmin Connect Personal API key (`GCDC_...`, stored in system keyring; `GARMIN_API_KEY` env var also supported)
-- `fit sync --days N` — Sync last N days (default 7; `--full` for all activities + 365 days daily; `--no-fit` to skip FIT zips; `--only activities|daily|weight`; `--force` to refresh cached rows)
+- `fit sync --days N` — Sync last N days concurrently (default 7; `--full` for all activities + 365 days daily; `--no-fit` to skip FIT zips; `--only activities|daily|weight`; `--force` to refresh cached rows; `--workers N`)
 - `fit config show` — View current config and API key status
 
 ### Browsing

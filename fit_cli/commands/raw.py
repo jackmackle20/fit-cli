@@ -36,8 +36,18 @@ def raw_activity(
 def raw_fit(
     garmin_id: int = typer.Argument(..., help="Activity Garmin ID"),
 ):
-    """Parse and dump a FIT file as JSON (per-second records)."""
+    """Parse and dump a FIT file as JSON (downloads lazily from Garmin if not cached)."""
     fit_path = FIT_DIR / f"{garmin_id}.zip"
+    if not fit_path.exists():
+        from fit_cli.client import download_fit, get_client
+
+        client = get_client()
+        if client:
+            fit_data = download_fit(client, garmin_id)
+            if fit_data:
+                FIT_DIR.mkdir(parents=True, exist_ok=True)
+                fit_path.write_bytes(fit_data)
+
     if not fit_path.exists():
         print_error(f"No FIT file for activity {garmin_id}. Run `fit sync` first.")
         return

@@ -1,23 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 import json
 from typing import Optional
 
 import typer
-from rich.progress import Progress, SpinnerColumn, TextColumn
 
-from fit_cli.client import (
-    GarminAPIError,
-    GarminAuthError,
-    download_fit,
-    fetch_activities,
-    fetch_body_battery,
-    fetch_daily_summary,
-    fetch_heart_rate,
-    fetch_hrv,
-    fetch_sleep,
-    fetch_weight,
-    require_client,
-)
 from fit_cli.config import FIT_DIR
 from fit_cli.db import (
     create_schema,
@@ -33,6 +20,7 @@ from fit_cli.output import err_console, print_error, print_output
 app = typer.Typer(help="Sync data from Garmin Connect")
 
 VALID_SECTIONS = {"activities", "daily", "weight"}
+COMMIT_BATCH_SIZE = 10
 
 
 def _get_existing_activity_ids(conn) -> set:
@@ -57,8 +45,11 @@ def _sync_activities(
     *,
     download_fits: bool = True,
     force: bool = False,
+    workers: int = 6,
 ) -> int:
-    """Sync activities from Garmin Connect."""
+    """Sync activities from Garmin Connect, with concurrent FIT downloads."""
+    from fit_cli.client import download_fit, fetch_activities
+
     progress.update(task, description="[cyan]Fetching activity list...")
     existing_ids = _get_existing_activity_ids(conn)
     activities = fetch_activities(client, start, end)
@@ -69,15 +60,9 @@ def _sync_activities(
         if act.get("activityId") and (force or act["activityId"] not in existing_ids)
     ]
 
-    count = 0
-    total = len(to_process)
-    for idx, act in enumerate(to_process, start=1):
+    fit_ids_to_download: list[int] = []
+    for act in to_process:
         garmin_id = act["activityId"]
-        progress.update(
-            task,
-            description=f"[cyan]Syncing activities ({idx}/{total})...",
-        )
-
         start_time = act.get("startTimeLocal", "")
         act_date = start_time[:10] if start_time else None
 
@@ -131,31 +116,75 @@ def _sync_activities(
         }
         upsert_activity(conn, row)
 
-        if download_fits:
-            fit_path = FIT_DIR / f"{garmin_id}.zip"
-            if not fit_path.exists():
-                FIT_DIR.mkdir(parents=True, exist_ok=True)
-                fit_data = download_fit(client, garmin_id)
-                if fit_data:
-                    fit_path.write_bytes(fit_data)
+        if download_fits and not (FIT_DIR / f"{garmin_id}.zip").exists():
+            fit_ids_to_download.append(garmin_id)
 
-        count += 1
+    # Commit all activity metadata immediately before downloading binary FIT archives
     conn.commit()
-    return count
+
+    if download_fits and fit_ids_to_download:
+        FIT_DIR.mkdir(parents=True, exist_ok=True)
+        total_fits = len(fit_ids_to_download)
+        done_fits = 0
+
+        def _fetch_one_fit(aid: int) -> tuple[int, Optional[bytes]]:
+            return aid, download_fit(client, aid)
+
+        if workers <= 1 or total_fits == 1:
+            for aid in fit_ids_to_download:
+                done_fits += 1
+                progress.update(
+                    task,
+                    description=f"[cyan]Downloading FIT files ({done_fits}/{total_fits})...",
+                )
+                _, data = _fetch_one_fit(aid)
+                if data:
+                    (FIT_DIR / f"{aid}.zip").write_bytes(data)
+        else:
+            with ThreadPoolExecutor(max_workers=min(workers, total_fits)) as pool:
+                futures = [pool.submit(_fetch_one_fit, aid) for aid in fit_ids_to_download]
+                for fut in as_completed(futures):
+                    aid, data = fut.result()
+                    if data:
+                        (FIT_DIR / f"{aid}.zip").write_bytes(data)
+                    done_fits += 1
+                    progress.update(
+                        task,
+                        description=f"[cyan]Downloading FIT files ({done_fits}/{total_fits})...",
+                    )
+
+    return len(to_process)
 
 
-def _fetch_body_battery_map(client, start: date, end: date) -> dict[str, dict]:
-    """Fetch body battery reports in <=30-day chunks, keyed by YYYY-MM-DD."""
-    bb_by_day: dict[str, dict] = {}
+def _fetch_body_battery_map(client, start: date, end: date, workers: int = 6) -> dict[str, dict]:
+    """Fetch body battery reports in <=30-day chunks (concurrently), keyed by YYYY-MM-DD."""
+    from fit_cli.client import fetch_body_battery
+
+    chunks: list[tuple[date, date]] = []
     chunk_start = start
     while chunk_start <= end:
         chunk_end = min(chunk_start + timedelta(days=29), end)
-        reports = fetch_body_battery(client, chunk_start, chunk_end)
-        if isinstance(reports, list):
-            for entry in reports:
-                if isinstance(entry, dict) and entry.get("date"):
-                    bb_by_day[entry["date"]] = entry
+        chunks.append((chunk_start, chunk_end))
         chunk_start = chunk_end + timedelta(days=1)
+
+    bb_by_day: dict[str, dict] = {}
+    if workers <= 1 or len(chunks) <= 1:
+        for cs, ce in chunks:
+            reports = fetch_body_battery(client, cs, ce)
+            if isinstance(reports, list):
+                for entry in reports:
+                    if isinstance(entry, dict) and entry.get("date"):
+                        bb_by_day[entry["date"]] = entry
+        return bb_by_day
+
+    with ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as pool:
+        futures = [pool.submit(fetch_body_battery, client, cs, ce) for cs, ce in chunks]
+        for fut in as_completed(futures):
+            reports = fut.result()
+            if isinstance(reports, list):
+                for entry in reports:
+                    if isinstance(entry, dict) and entry.get("date"):
+                        bb_by_day[entry["date"]] = entry
     return bb_by_day
 
 
@@ -234,6 +263,100 @@ def _non_negative(val) -> Optional[int]:
     return None
 
 
+def _fetch_day_bundle(client, day: date) -> tuple[str, Optional[dict], Optional[dict], Optional[dict], Optional[dict]]:
+    """Fetch all per-day endpoints for a single date (runs in worker threads)."""
+    from fit_cli.client import (
+        fetch_daily_summary,
+        fetch_heart_rate,
+        fetch_hrv,
+        fetch_sleep,
+    )
+
+    stats = fetch_daily_summary(client, day)
+    hr = fetch_heart_rate(client, day)
+    sleep_data = fetch_sleep(client, day)
+    hrv = fetch_hrv(client, day)
+    return day.strftime("%Y-%m-%d"), stats, hr, sleep_data, hrv
+
+
+def _write_day_bundle(
+    conn,
+    day_str: str,
+    stats: Optional[dict],
+    hr: Optional[dict],
+    sleep_data: Optional[dict],
+    hrv: Optional[dict],
+    bb: Optional[dict],
+):
+    """Persist one day's fetched data on the main thread."""
+    row: dict = {"date": day_str}
+
+    if isinstance(stats, dict):
+        row["steps"] = stats.get("totalSteps")
+        row["distance_m"] = stats.get("totalDistanceMeters")
+        row["calories_total"] = stats.get("totalKilocalories")
+        row["calories_active"] = stats.get("activeKilocalories")
+        row["floors_climbed"] = (
+            round(stats["floorsAscended"])
+            if isinstance(stats.get("floorsAscended"), (int, float))
+            else None
+        )
+        mod = stats.get("moderateIntensityMinutes")
+        vig = stats.get("vigorousIntensityMinutes")
+        if mod is not None or vig is not None:
+            row["intensity_minutes"] = (mod or 0) + (vig or 0)
+
+        row["resting_hr"] = stats.get("restingHeartRate")
+        row["max_hr"] = stats.get("maxHeartRate")
+        row["avg_stress"] = _non_negative(stats.get("averageStressLevel"))
+        row["max_stress"] = _non_negative(stats.get("maxStressLevel"))
+        row["body_battery_high"] = stats.get("bodyBatteryHighestValue")
+        row["body_battery_low"] = stats.get("bodyBatteryLowestValue")
+
+    if isinstance(hr, dict):
+        if hr.get("restingHeartRate") is not None:
+            row["resting_hr"] = hr.get("restingHeartRate")
+        avg_hr = _extract_avg_hr(hr)
+        if avg_hr is not None:
+            row["avg_hr"] = avg_hr
+        if hr.get("maxHeartRate") is not None:
+            row["max_hr"] = hr.get("maxHeartRate")
+
+    if bb and (row.get("body_battery_high") is None or row.get("body_battery_low") is None):
+        levels = _extract_bb_levels(bb)
+        if levels:
+            row["body_battery_high"] = max(levels)
+            row["body_battery_low"] = min(levels)
+
+    if isinstance(hrv, dict):
+        summary = hrv.get("hrvSummary")
+        if isinstance(summary, dict):
+            row["hrv_value"] = summary.get("lastNightAvg") or summary.get("weeklyAvg")
+
+    parsed_sleep = _parse_sleep(sleep_data) if sleep_data else None
+    if parsed_sleep:
+        row["sleep_score"] = parsed_sleep.get("score")
+        row["sleep_duration_s"] = parsed_sleep.get("duration_s")
+        upsert_sleep(conn, {"date": day_str, **parsed_sleep})
+    elif isinstance(stats, dict) and stats.get("sleepingSeconds"):
+        row["sleep_duration_s"] = stats.get("sleepingSeconds")
+
+    raw = {}
+    if stats:
+        raw["stats"] = stats
+    if hr:
+        raw["heart_rate"] = hr
+    if bb:
+        raw["body_battery"] = bb
+    if hrv:
+        raw["hrv"] = hrv
+    if sleep_data:
+        raw["sleep"] = sleep_data
+    row["raw_json"] = json.dumps(raw)
+
+    upsert_daily_summary(conn, row)
+
+
 def _sync_daily(
     client,
     conn,
@@ -243,8 +366,9 @@ def _sync_daily(
     task,
     *,
     force: bool = False,
+    workers: int = 6,
 ) -> int:
-    """Sync daily summaries, heart rate, sleep, stress, body battery, HRV."""
+    """Sync daily summaries, heart rate, sleep, stress, body battery, HRV concurrently."""
     existing_dates = _get_existing_daily_dates(conn)
     today = date.today()
     always_refresh = {
@@ -264,86 +388,49 @@ def _sync_daily(
         return 0
 
     progress.update(task, description="[cyan]Fetching body battery reports...")
-    bb_by_day = _fetch_body_battery_map(client, days_to_sync[0], days_to_sync[-1])
+    bb_by_day = _fetch_body_battery_map(client, days_to_sync[0], days_to_sync[-1], workers=workers)
 
+    total = len(days_to_sync)
     count = 0
-    for day in days_to_sync:
-        day_str = day.strftime("%Y-%m-%d")
-        progress.update(task, description=f"[cyan]Syncing daily data: {day_str}...")
 
-        stats = fetch_daily_summary(client, day)
-        hr = fetch_heart_rate(client, day)
-        sleep_data = fetch_sleep(client, day)
-        hrv = fetch_hrv(client, day)
-        bb = bb_by_day.get(day_str)
-
-        row: dict = {"date": day_str}
-
-        if isinstance(stats, dict):
-            row["steps"] = stats.get("totalSteps")
-            row["distance_m"] = stats.get("totalDistanceMeters")
-            row["calories_total"] = stats.get("totalKilocalories")
-            row["calories_active"] = stats.get("activeKilocalories")
-            row["floors_climbed"] = (
-                round(stats["floorsAscended"])
-                if isinstance(stats.get("floorsAscended"), (int, float))
-                else None
+    if workers <= 1 or total == 1:
+        for day in days_to_sync:
+            day_str, stats, hr, sleep_data, hrv = _fetch_day_bundle(client, day)
+            _write_day_bundle(conn, day_str, stats, hr, sleep_data, hrv, bb_by_day.get(day_str))
+            count += 1
+            progress.update(
+                task,
+                description=f"[cyan]Syncing daily data ({count}/{total}): {day_str}...",
             )
-            mod = stats.get("moderateIntensityMinutes")
-            vig = stats.get("vigorousIntensityMinutes")
-            if mod is not None or vig is not None:
-                row["intensity_minutes"] = (mod or 0) + (vig or 0)
-
-            row["resting_hr"] = stats.get("restingHeartRate")
-            row["max_hr"] = stats.get("maxHeartRate")
-            row["avg_stress"] = _non_negative(stats.get("averageStressLevel"))
-            row["max_stress"] = _non_negative(stats.get("maxStressLevel"))
-            row["body_battery_high"] = stats.get("bodyBatteryHighestValue")
-            row["body_battery_low"] = stats.get("bodyBatteryLowestValue")
-
-        if isinstance(hr, dict):
-            if hr.get("restingHeartRate") is not None:
-                row["resting_hr"] = hr.get("restingHeartRate")
-            avg_hr = _extract_avg_hr(hr)
-            if avg_hr is not None:
-                row["avg_hr"] = avg_hr
-            if hr.get("maxHeartRate") is not None:
-                row["max_hr"] = hr.get("maxHeartRate")
-
-        if bb and (row.get("body_battery_high") is None or row.get("body_battery_low") is None):
-            levels = _extract_bb_levels(bb)
-            if levels:
-                row["body_battery_high"] = max(levels)
-                row["body_battery_low"] = min(levels)
-
-        if isinstance(hrv, dict):
-            summary = hrv.get("hrvSummary")
-            if isinstance(summary, dict):
-                row["hrv_value"] = summary.get("lastNightAvg") or summary.get("weeklyAvg")
-
-        parsed_sleep = _parse_sleep(sleep_data) if sleep_data else None
-        if parsed_sleep:
-            row["sleep_score"] = parsed_sleep.get("score")
-            row["sleep_duration_s"] = parsed_sleep.get("duration_s")
-            upsert_sleep(conn, {"date": day_str, **parsed_sleep})
-        elif isinstance(stats, dict) and stats.get("sleepingSeconds"):
-            row["sleep_duration_s"] = stats.get("sleepingSeconds")
-
-        raw = {}
-        if stats:
-            raw["stats"] = stats
-        if hr:
-            raw["heart_rate"] = hr
-        if bb:
-            raw["body_battery"] = bb
-        if hrv:
-            raw["hrv"] = hrv
-        if sleep_data:
-            raw["sleep"] = sleep_data
-        row["raw_json"] = json.dumps(raw)
-
-        upsert_daily_summary(conn, row)
-        count += 1
+            if count % COMMIT_BATCH_SIZE == 0:
+                conn.commit()
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, total)) as pool:
+            futures = [pool.submit(_fetch_day_bundle, client, day) for day in days_to_sync]
+            try:
+                for fut in as_completed(futures):
+                    day_str, stats, hr, sleep_data, hrv = fut.result()
+                    _write_day_bundle(
+                        conn,
+                        day_str,
+                        stats,
+                        hr,
+                        sleep_data,
+                        hrv,
+                        bb_by_day.get(day_str),
+                    )
+                    count += 1
+                    progress.update(
+                        task,
+                        description=f"[cyan]Syncing daily data ({count}/{total}): {day_str}...",
+                    )
+                    if count % COMMIT_BATCH_SIZE == 0:
+                        conn.commit()
+            except Exception:
+                conn.commit()
+                for f in futures:
+                    f.cancel()
+                raise
 
     conn.commit()
     return count
@@ -351,6 +438,8 @@ def _sync_daily(
 
 def _sync_weight(client, conn, start: date, end: date, progress, task) -> int:
     """Sync weight data."""
+    from fit_cli.client import fetch_weight
+
     progress.update(task, description="[cyan]Syncing weight data...")
     data = fetch_weight(client, start, end)
     if not isinstance(data, dict):
@@ -420,9 +509,20 @@ def sync(
         "--force",
         help="Re-sync already cached activities/days in range",
     ),
+    workers: int = typer.Option(
+        6,
+        "--workers",
+        min=1,
+        max=12,
+        help="Concurrent worker threads for API fetches (default: 6)",
+    ),
     json_: bool = typer.Option(False, "--json", help="Output as JSON"),
     db: Optional[str] = typer.Option(None, "--db", help="Path to SQLite DB"),
 ):
+    from rich.progress import Progress, SpinnerColumn, TextColumn
+
+    from fit_cli.client import GarminAPIError, GarminAuthError, require_client
+
     sections = VALID_SECTIONS
     if only:
         requested = {s.strip().lower() for s in only.split(",") if s.strip()}
@@ -458,6 +558,9 @@ def sync(
     results = {"activities": 0, "daily": 0, "weight": 0}
 
     try:
+        # Pre-warm Bearer token once on the main thread before concurrent fetches
+        client.ensure_token()
+
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -476,6 +579,7 @@ def sync(
                     task,
                     download_fits=not no_fit,
                     force=force,
+                    workers=workers,
                 )
             if "daily" in sections:
                 results["daily"] = _sync_daily(
@@ -486,6 +590,7 @@ def sync(
                     progress,
                     task,
                     force=force,
+                    workers=workers,
                 )
             if "weight" in sections:
                 weight_start = start if not full else end - timedelta(days=365 * 5)
@@ -510,7 +615,11 @@ def sync(
     }
 
     def rich_fn(d, c):
-        range_label = "all history" if d["full"] and "activities" in sections else f"{d['start']} to {d['end']}"
+        range_label = (
+            "all history"
+            if d["full"] and "activities" in sections
+            else f"{d['start']} to {d['end']}"
+        )
         c.print(f"\n[green]✓[/green] Sync complete ({range_label})")
         if "activities" in sections:
             c.print(f"  Activities : [bold]{d['activities_synced']}[/bold] synced")

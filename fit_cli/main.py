@@ -31,20 +31,23 @@ app.add_typer(skill.app, name="install-skill")
 
 @app.callback()
 def main_callback(ctx: typer.Context):
-    """Auto-trigger init on first run (unless already running init or config)."""
-    from fit_cli.config import is_initialized
-    cmd = ctx.invoked_subcommand
-    if "--help" in (ctx.params.get("help", False),) or any("--help" in a for a in (ctx.args or [])):
-        return
+    """Auto-trigger init on first sync (local read commands don't require auth)."""
     import sys
+
     if "--help" in sys.argv:
         return
-    if cmd not in ("init", "config", None) and not is_initialized():
-        from fit_cli.output import err_console
-        err_console.print("[yellow]First time? Running setup...[/yellow]\n")
-        from fit_cli.commands.init import init
-        ctx.invoke(init)
-        err_console.print()
+    cmd = ctx.invoked_subcommand
+    if cmd == "sync":
+        from fit_cli.config import is_initialized
+
+        if not is_initialized():
+            from fit_cli.output import err_console
+
+            err_console.print("[yellow]First time? Running setup...[/yellow]\n")
+            from fit_cli.commands.init import init
+
+            ctx.invoke(init)
+            err_console.print()
 
 
 if __name__ == "__main__":

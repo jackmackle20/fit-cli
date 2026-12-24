@@ -55,7 +55,9 @@ CREATE TABLE IF NOT EXISTS activities (
     raw_json            TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_activities_date ON activities(date);
+CREATE INDEX IF NOT EXISTS idx_activities_start_time ON activities(start_time DESC);
 CREATE INDEX IF NOT EXISTS idx_activities_type ON activities(activity_type);
+CREATE INDEX IF NOT EXISTS idx_activities_type_nocase ON activities(activity_type COLLATE NOCASE);
 
 CREATE TABLE IF NOT EXISTS daily_summary (
     date                TEXT PRIMARY KEY,
@@ -129,6 +131,9 @@ ACTIVITY_COLUMNS = [
     "raw_json",
 ]
 
+ACTIVITY_LIST_COLUMNS = [c for c in ACTIVITY_COLUMNS if c != "raw_json"]
+ACTIVITY_LIST_SELECT = ", ".join(ACTIVITY_LIST_COLUMNS)
+
 DAILY_SUMMARY_COLUMNS = [
     "date", "steps", "distance_m", "calories_total", "calories_active",
     "floors_climbed", "intensity_minutes", "resting_hr", "avg_hr", "max_hr",
@@ -136,6 +141,9 @@ DAILY_SUMMARY_COLUMNS = [
     "sleep_score", "sleep_duration_s", "hrv_value",
     "raw_json",
 ]
+
+DAILY_SUMMARY_LIST_COLUMNS = [c for c in DAILY_SUMMARY_COLUMNS if c != "raw_json"]
+DAILY_SUMMARY_LIST_SELECT = ", ".join(DAILY_SUMMARY_LIST_COLUMNS)
 
 SLEEP_COLUMNS = [
     "date", "sleep_start", "sleep_end", "duration_s", "deep_s",
@@ -215,6 +223,7 @@ def list_activities(
     activity_type: Optional[str] = None,
     limit: int = 20,
     offset: int = 0,
+    include_raw: bool = False,
 ) -> list[dict]:
     where = ["1=1"]
     params: list = []
@@ -226,11 +235,12 @@ def list_activities(
         where.append("date<=?")
         params.append(to_date)
     if activity_type:
-        where.append("LOWER(activity_type)=LOWER(?)")
+        where.append("activity_type=? COLLATE NOCASE")
         params.append(activity_type)
 
+    cols = "*" if include_raw else ACTIVITY_LIST_SELECT
     sql = (
-        f"SELECT * FROM activities WHERE {' AND '.join(where)} "
+        f"SELECT {cols} FROM activities WHERE {' AND '.join(where)} "
         f"ORDER BY start_time DESC LIMIT ? OFFSET ?"
     )
     params += [limit, offset]
@@ -238,9 +248,15 @@ def list_activities(
     return [dict(r) for r in rows]
 
 
-def get_activity(conn: sqlite3.Connection, garmin_id: int) -> Optional[dict]:
+def get_activity(
+    conn: sqlite3.Connection,
+    garmin_id: int,
+    *,
+    include_raw: bool = False,
+) -> Optional[dict]:
+    cols = "*" if include_raw else ACTIVITY_LIST_SELECT
     row = conn.execute(
-        "SELECT * FROM activities WHERE garmin_id=?", (garmin_id,)
+        f"SELECT {cols} FROM activities WHERE garmin_id=?", (garmin_id,)
     ).fetchone()
     return dict(row) if row else None
 
@@ -271,7 +287,7 @@ def aggregate_activities(
         where.append("date<=?")
         params.append(to_date)
     if activity_type:
-        where.append("LOWER(activity_type)=LOWER(?)")
+        where.append("activity_type=? COLLATE NOCASE")
         params.append(activity_type)
 
     sql = f"""
@@ -307,6 +323,7 @@ def list_daily_summaries(
     from_date: Optional[str] = None,
     to_date: Optional[str] = None,
     limit: int = 20,
+    include_raw: bool = False,
 ) -> list[dict]:
     where = ["1=1"]
     params: list = []
@@ -318,8 +335,9 @@ def list_daily_summaries(
         where.append("date<=?")
         params.append(to_date)
 
+    cols = "*" if include_raw else DAILY_SUMMARY_LIST_SELECT
     sql = (
-        f"SELECT * FROM daily_summary WHERE {' AND '.join(where)} "
+        f"SELECT {cols} FROM daily_summary WHERE {' AND '.join(where)} "
         f"ORDER BY date DESC LIMIT ?"
     )
     params.append(limit)

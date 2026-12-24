@@ -2,6 +2,7 @@
 
 import base64
 import json
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -21,6 +22,7 @@ BASE_URL = "https://personal.connectapi.garmin.com"
 TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
 TOKEN_EXPIRY_BUFFER_S = 300
 DEFAULT_TIMEOUT_S = 30
+MAX_RETRIES = 3
 
 
 class GarminAuthError(Exception):
@@ -66,6 +68,7 @@ class GarminPersonalClient:
         self.api_key = api_key.strip()
         self.persist_token = persist_token
         self._token: Optional[str] = None
+        self._token_lock = threading.Lock()
         if persist_token:
             cached = get_cached_token()
             if _is_token_valid(cached):
@@ -121,7 +124,14 @@ class GarminPersonalClient:
     def _get_token(self, *, force_refresh: bool = False) -> str:
         if not force_refresh and _is_token_valid(self._token):
             return self._token  # type: ignore[return-value]
-        return self._exchange_token()
+        with self._token_lock:
+            if not force_refresh and _is_token_valid(self._token):
+                return self._token  # type: ignore[return-value]
+            return self._exchange_token()
+
+    def ensure_token(self) -> str:
+        """Ensure a valid Bearer token is cached (call before spawning threads)."""
+        return self._get_token()
 
     def _request(
         self,
@@ -129,7 +139,7 @@ class GarminPersonalClient:
         params: Optional[dict[str, Any]] = None,
         *,
         binary: bool = False,
-        _retried: bool = False,
+        _retried_auth: bool = False,
     ) -> Any:
         url = f"{BASE_URL}{path}"
         if params:
@@ -137,37 +147,60 @@ class GarminPersonalClient:
             if clean:
                 url = f"{url}?{urllib.parse.urlencode(clean)}"
 
-        token = self._get_token()
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "*/*",
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT_S) as resp:
-                if resp.status == 204:
+        last_err: Optional[Exception] = None
+        for attempt in range(MAX_RETRIES):
+            token = self._get_token()
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "*/*",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=DEFAULT_TIMEOUT_S) as resp:
+                    if resp.status == 204:
+                        return None
+                    data = resp.read()
+                    if not data:
+                        return None
+                    if binary:
+                        return data
+                    return json.loads(data.decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and not _retried_auth:
+                    with self._token_lock:
+                        if self._token == token:
+                            self._token = None
+                            if self.persist_token:
+                                clear_cached_token()
+                    self._get_token(force_refresh=True)
+                    return self._request(
+                        path,
+                        params=params,
+                        binary=binary,
+                        _retried_auth=True,
+                    )
+                if e.code == 404:
                     return None
-                data = resp.read()
-                if not data:
-                    return None
-                if binary:
-                    return data
-                return json.loads(data.decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            if e.code == 401 and not _retried:
-                self._token = None
-                if self.persist_token:
-                    clear_cached_token()
-                self._get_token(force_refresh=True)
-                return self._request(path, params=params, binary=binary, _retried=True)
-            if e.code == 404:
-                return None
-            body = e.read().decode("utf-8", errors="replace")[:200]
-            raise GarminAPIError(e.code, path, body) from e
-        except urllib.error.URLError as e:
-            raise GarminAPIError(0, path, str(e.reason)) from e
+                if e.code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES - 1:
+                    retry_after = e.headers.get("Retry-After") if e.headers else None
+                    try:
+                        delay = float(retry_after) if retry_after else (1.0 * (2**attempt))
+                    except ValueError:
+                        delay = 1.0 * (2**attempt)
+                    time.sleep(min(delay, 10.0))
+                    continue
+                body = e.read().decode("utf-8", errors="replace")[:200]
+                raise GarminAPIError(e.code, path, body) from e
+            except urllib.error.URLError as e:
+                last_err = e
+                if attempt < MAX_RETRIES - 1:
+                    time.sleep(1.0 * (2**attempt))
+                    continue
+                raise GarminAPIError(0, path, str(e.reason)) from e
+
+        raise GarminAPIError(0, path, str(last_err or "request failed"))
 
     def get_json(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         return self._request(path, params=params, binary=False)
