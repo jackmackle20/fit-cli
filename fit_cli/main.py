@@ -10,6 +10,7 @@ from fit_cli.commands import weight
 from fit_cli.commands import stats
 from fit_cli.commands import raw
 from fit_cli.commands import skill
+from fit_cli.commands import serve
 
 app = typer.Typer(
     name="fit",
@@ -27,6 +28,7 @@ app.add_typer(weight.app, name="weight")
 app.add_typer(stats.app, name="stats")
 app.add_typer(raw.app, name="raw")
 app.add_typer(skill.app, name="install-skill")
+app.add_typer(serve.app, name="serve")
 
 
 @app.callback()

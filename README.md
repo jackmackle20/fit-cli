@@ -137,6 +137,7 @@ fit raw query "SELECT date, activity_type, duration_s, zone2_s FROM activities W
 | `fit raw day DATE` | Raw Garmin API JSON for a day's health metrics |
 | `fit raw query SQL` | Run read-only `SELECT` SQL, returns JSON |
 | `fit install-skill` | Install the `/fit` slash command for Claude Code |
+| `fit serve` | Run personal MCP server (Streamable HTTP `/mcp` or `--transport stdio`) |
 
 *(Note: table output currently formats values in metric units; raw SQLite and JSON fields store Garmin's native metric units such as meters, seconds, m/s, °C, and kg.)*
 
@@ -149,6 +150,48 @@ By default, data is stored in `~/.garmin-cli/` (override with the `FIT_DATA_DIR`
 | `garmin.db` | SQLite database (WAL mode) with `activities`, `daily_summary`, `sleep`, `weight`, and `sync_state` |
 | `fit/<id>.zip` | Original binary `.FIT` archives downloaded from Garmin |
 | `config.json` | Non-secret preferences (`display_name`, `units`) |
+
+## Personal MCP Server (ChatGPT, Gemini, Muse, Claude)
+
+`fit-cli` includes a provider-agnostic **Streamable HTTP MCP server** (`fit serve`) so your phone and desktop AI apps can query your personal Garmin database live — with hourly auto-sync and zero external auth services.
+
+Install with the optional `[mcp]` extra:
+
+```bash
+uv tool install "git+https://github.com/jackmackle20/fit-cli.git[mcp]"
+```
+
+### Exposed MCP tools
+
+* `get_overview` — last N days of sleep, RHR, Body Battery, stress, and recent workouts
+* `list_activities` — filter by type/date or aggregate by `week` / `month` / `year`
+* `get_activity_detail` — full activity stats + downsampled `.FIT` laps and HR/elevation/speed profile
+* `get_daily_health` — daily summaries, sleep stages, weight, and VO2 max
+* `query_sql` — read-only `SELECT` / `WITH` SQL over `garmin.db`
+* `sync_now` — trigger an immediate incremental Garmin sync
+
+### Deploy anywhere (Docker / Render / Fly.io / Railway / VPS / Cloudflare Tunnel)
+
+The bundled [Dockerfile](Dockerfile) and [docker-compose.yml](docker-compose.yml) keep everything stateful in one `/data` volume (`garmin.db`, `fit/*.zip`, and `.mcp_auth.json`) and configure purely via environment variables:
+
+| Env Var | Required | Description |
+|---|---|---|
+| `GARMIN_API_KEY` | Yes (for sync) | Your personal `GCDC_...` key |
+| `FIT_MCP_PUBLIC_URL` | Yes (for OAuth) | Public HTTPS base URL, e.g. `https://fit.yourdomain.com` |
+| `FIT_MCP_PASSWORD` | For OAuth 2.1 | Single-user passphrase for ChatGPT / Gemini / Claude login screen |
+| `FIT_MCP_TOKEN` | For Bearer auth | Static secret for Meta Muse, scripts, or curl |
+| `FIT_DATA_DIR` | Optional | Data directory (default `~/.garmin-cli`, `/data` in Docker) |
+| `FIT_SYNC_INTERVAL_MINUTES` | Optional | Background sync interval in minutes (default `60`, `0` to disable) |
+
+Mount a persistent volume at `/data` (4+ years of data + FIT zips is ~50–80 MB). Health checks live at `GET /healthz`.
+
+### Connecting your AI apps (all private — no public directory publishing needed)
+
+* **ChatGPT (Web + iOS):** Add `https://<your-domain>/mcp` in ChatGPT Web → Settings → Apps/Connectors (Developer Mode) and authorize with `FIT_MCP_PASSWORD`. Syncs to iOS automatically.
+* **Gemini (Web + Mobile):** Add `https://<your-domain>/mcp` at `gemini.google.com` → Settings → Connected Apps → Add a custom app, and authorize with `FIT_MCP_PASSWORD`.
+* **Meta Muse (Mobile / WhatsApp):** Tell Muse in chat to add a custom Streamable HTTP MCP connector at `https://<your-domain>/mcp` using Bearer auth, and enter `FIT_MCP_TOKEN` in Muse's Secure Credentials Store prompt.
+* **Claude (Web + iOS):** Add `https://<your-domain>/mcp` in Claude Web → Settings → Connectors → Add custom connector.
+* **Local desktop clients (zero hosting):** Run `fit serve --transport stdio` directly from Claude Desktop, Cursor, or Muse Code.
 
 ## Using with AI Agents
 

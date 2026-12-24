@@ -13,6 +13,11 @@ dependencies = [
     "fitparse>=0.0.12",
 ]
 
+[project.optional-dependencies]
+mcp = [
+    "mcp>=2.0.0",
+]
+
 [project.scripts]
 fit = "fit_cli.main:app"
 
