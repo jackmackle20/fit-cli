@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS daily_summary (
     sleep_score         INTEGER,
     sleep_duration_s    INTEGER,
     hrv_value           REAL,
+    vo2_max             REAL,
     raw_json            TEXT
 );
 
@@ -138,7 +139,7 @@ DAILY_SUMMARY_COLUMNS = [
     "date", "steps", "distance_m", "calories_total", "calories_active",
     "floors_climbed", "intensity_minutes", "resting_hr", "avg_hr", "max_hr",
     "avg_stress", "max_stress", "body_battery_high", "body_battery_low",
-    "sleep_score", "sleep_duration_s", "hrv_value",
+    "sleep_score", "sleep_duration_s", "hrv_value", "vo2_max",
     "raw_json",
 ]
 
@@ -167,6 +168,10 @@ def get_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
 
 def create_schema(conn: sqlite3.Connection):
     conn.executescript(DDL)
+    # Lightweight idempotent migrations for existing databases
+    daily_cols = {r["name"] for r in conn.execute("PRAGMA table_info(daily_summary)").fetchall()}
+    if "vo2_max" not in daily_cols:
+        conn.execute("ALTER TABLE daily_summary ADD COLUMN vo2_max REAL")
     conn.commit()
 
 

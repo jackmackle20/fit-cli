@@ -37,7 +37,7 @@ def main_callback(ctx: typer.Context):
     if "--help" in sys.argv:
         return
     cmd = ctx.invoked_subcommand
-    if cmd == "sync":
+    if cmd == "sync" and "--reparse" not in sys.argv:
         from fit_cli.config import is_initialized
 
         if not is_initialized():
@@ -46,7 +46,7 @@ def main_callback(ctx: typer.Context):
             err_console.print("[yellow]First time? Running setup...[/yellow]\n")
             from fit_cli.commands.init import init
 
-            ctx.invoke(init)
+            ctx.invoke(init, api_key=None, units=None, json_=False)
             err_console.print()
 
 

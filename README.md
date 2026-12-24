@@ -111,7 +111,7 @@ fit raw activity 12345678
 # Automatically downloads and caches the FIT zip from Garmin if not present locally
 fit raw fit 12345678
 
-# Full daily health API JSON (stats, heart rate curve, Body Battery, sleep, HRV)
+# Full daily health API JSON (stats, heart rate curve, Body Battery, sleep, HRV, VO2 max)
 fit raw day 2026-03-15
 
 # Read-only SQL against local SQLite
@@ -123,7 +123,7 @@ fit raw query "SELECT date, activity_type, duration_s, zone2_s FROM activities W
 | Command | Description |
 |---|---|
 | `fit init` | Store and verify your Garmin Personal API key (`--api-key`, `--units`) |
-| `fit sync` | Sync from Garmin Connect (`--days`, `--full`, `--since`, `--only`, `--no-fit`, `--force`, `--workers`) |
+| `fit sync` | Sync from Garmin Connect (`--days`, `--full`, `--since`, `--only`, `--no-fit`, `--force`, `--reparse`, `--workers`) |
 | `fit config show` | View current config and API key source (`env` / `keyring`) |
 | `fit config set KEY VALUE` | Set a config value (`display_name`, `units`) |
 | `fit activities list` | List or aggregate activities (`--type`, `--from`, `--to`, `--group-by`) |

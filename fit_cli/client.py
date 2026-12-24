@@ -22,7 +22,7 @@ BASE_URL = "https://personal.connectapi.garmin.com"
 TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
 TOKEN_EXPIRY_BUFFER_S = 300
 DEFAULT_TIMEOUT_S = 30
-MAX_RETRIES = 3
+MAX_RETRIES = 5
 
 
 class GarminAuthError(Exception):
@@ -366,6 +366,22 @@ def fetch_hrv(client: GarminPersonalClient, day: date) -> Optional[dict]:
     """Fetch HRV data for a specific date."""
     try:
         return client.get_json(f"/hrv-service/hrv/{day.strftime('%Y-%m-%d')}")
+    except GarminAuthError:
+        raise
+    except Exception:
+        return None
+
+
+def fetch_vo2_max(
+    client: GarminPersonalClient,
+    start: date,
+    end: date,
+) -> Optional[list]:
+    """Fetch VO2 max (maxmet) daily estimates for a date range (up to 366 days)."""
+    try:
+        start_s = start.strftime("%Y-%m-%d")
+        end_s = end.strftime("%Y-%m-%d")
+        return client.get_json(f"/metrics-service/metrics/maxmet/daily/{start_s}/{end_s}")
     except GarminAuthError:
         raise
     except Exception:

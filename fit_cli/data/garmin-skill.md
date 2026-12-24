@@ -34,7 +34,7 @@ You have access to the `fit` CLI tool for querying Garmin Connect health and fit
 Key columns: `garmin_id`, `activity_type`, `name`, `date`, `start_time`, `duration_s`, `elapsed_duration_s`, `moving_duration_s`, `distance_m`, `avg_speed`, `max_speed`, `elevation_gain`, `elevation_loss`, `min_elevation`, `max_elevation`, `avg_elevation`, `max_vertical_speed`, `avg_hr`, `max_hr`, `calories`, `bmr_calories`, `zone1_s`, `zone2_s`, `zone3_s`, `zone4_s`, `zone5_s`, `min_temperature`, `max_temperature`, `start_latitude`, `start_longitude`, `end_latitude`, `end_longitude`, `location_name`, `lap_count`, `raw_json`
 
 ### daily_summary
-Key columns: `date`, `steps`, `distance_m`, `calories_total`, `calories_active`, `floors_climbed`, `intensity_minutes`, `resting_hr`, `avg_hr`, `max_hr`, `avg_stress`, `max_stress`, `body_battery_high`, `body_battery_low`, `sleep_score`, `sleep_duration_s`, `hrv_value`, `raw_json`
+Key columns: `date`, `steps`, `distance_m`, `calories_total`, `calories_active`, `floors_climbed`, `intensity_minutes`, `resting_hr`, `avg_hr`, `max_hr`, `avg_stress`, `max_stress`, `body_battery_high`, `body_battery_low`, `sleep_score`, `sleep_duration_s`, `hrv_value`, `vo2_max`, `raw_json`
 
 ### sleep
 Key columns: `date`, `sleep_start`, `sleep_end`, `duration_s`, `deep_s`, `light_s`, `rem_s`, `awake_s`, `score`

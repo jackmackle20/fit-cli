@@ -62,6 +62,8 @@ def summary(
             lines.append(f"Sleep         : {_fmt_duration(d.get('sleep_duration_s'))}")
             lines.append(f"Sleep Score   : {d.get('sleep_score') or '-'}")
             lines.append(f"HRV           : {d.get('hrv_value') or '-'}")
+            if d.get("vo2_max") is not None:
+                lines.append(f"VO2 Max       : {d.get('vo2_max')}")
 
             panel = Panel("\n".join(lines), title=f"Daily Summary — {d.get('date')}", border_style="blue")
             c.print(panel)
