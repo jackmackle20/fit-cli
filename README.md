@@ -1,94 +1,120 @@
 # fit-cli
 
-A CLI tool for syncing, caching, and querying your Garmin Connect health and fitness data. Local SQLite database for fast queries, raw JSON for full API responses, and FIT files for per-second granularity.
+A fast, local-first CLI for syncing, caching, and querying your Garmin Connect fitness and health data — built for both humans and AI coding agents.
+
+Uses Garmin's **official Connect Personal API** (no password scraping, no `garminconnect`/`garth`, pure Python stdlib HTTP), stores everything locally in **SQLite + original `.FIT` files**, and answers local queries in ~50ms.
+
+## Why fit-cli?
+
+* **Official Personal API** — Authenticates with your own `GCDC_...` Personal API key stored in your OS keychain (or `GARMIN_API_KEY` env var). No credentials on disk, no third-party cloud middleman.
+* **Three layers of data locally** — Structured SQLite columns for fast queries, full `raw_json` Garmin API responses, and binary `.FIT` files for per-second HR, GPS, power, cadence, and lap data.
+* **Fast concurrent sync** — Parallel fetching (`--workers`), resumable incremental commits, batched Body Battery requests, and lazy `.FIT` downloads on demand.
+* **Agent-ready** — Structured JSON output, arbitrary read-only SQL via `fit raw query`, and a built-in Claude Code slash command (`fit install-skill`).
 
 ## Install
 
 Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone https://github.com/jackmackle20/fit-cli.git
-uv tool install ./fit-cli
+uv tool install git+https://github.com/jackmackle20/fit-cli.git
 ```
 
-Or for development:
+For local development:
 
 ```bash
+git clone https://github.com/jackmackle20/fit-cli.git
 cd fit-cli
-uv venv && source .venv/bin/activate
-uv pip install -e .
+uv sync
 ```
 
 ## Setup
 
-Generate a Personal API key in Garmin Connect Web: **Profile & Account → Settings → Personal API Key** (`GCDC_...`).
+1. Generate a **Personal API key** (`GCDC_...`) in Garmin Connect Web:
+   **Profile & Account → Settings → Personal API Key**
+   *(Garmin Personal API keys are for individual personal use and expire after your chosen window, 30–365 days — re-run `fit init` when rotating keys.)*
+
+2. Store your key in the system keychain (macOS Keychain / Linux Secret Service):
 
 ```bash
 fit init
 ```
 
-Paste your Personal API key when prompted. The key and its short-lived Bearer token are stored in your system keychain (macOS Keychain, Linux Secret Service) — no secrets on disk.
+You can also pass the key via environment variable (handy for scripts, cron, or CI):
 
-You can also provide the key via the `GARMIN_API_KEY` environment variable (useful for scripts or CI).
+```bash
+export GARMIN_API_KEY="GCDC_..."
+```
 
 ## Usage
 
+### Syncing data
+
 ```bash
-# Sync last 7 days of data (activities, daily health, sleep, weight, FIT files)
+# Sync last 7 days (activities, daily health, sleep, weight, FIT files)
+# Always refreshes today and yesterday so partial-day stats stay current
 fit sync
 
-# Full historical sync (all activities + 365 days of daily health)
+# Full historical backfill (all activities + 365 days of daily health)
 fit sync --full
 
-# Fast backfill without downloading binary FIT files, or sync only one section
+# Fast metadata-only backfill (skip binary FIT zips; download lazily later via `fit raw fit`)
 fit sync --full --no-fit
+
+# Sync from a specific date, or only specific sections
+fit sync --since 2024-01-01
 fit sync --only activities --no-fit
 fit sync --days 30 --only daily --force
 
+# Tune concurrency (default: 6 workers, with automatic 429 retry backoff)
+fit sync --since 2025-01-01 --workers 4
+```
+
+### Querying local data
+
+All read commands query the local SQLite database directly (zero network calls, no keychain lookup):
+
+```bash
 # Browse activities
 fit activities list
 fit activities list --type cycling --from 2026-01-01
 fit activities show 12345678
 
-# Aggregate activities by period
+# Aggregate activities by period (duration, distance, elevation, HR zones 1-5)
 fit activities list --type running --group-by week
-fit activities list --type cycling --group-by month --from 2026-01-01
+fit activities list --type resort_skiing --group-by month --from 2025-11-01
 
-# Daily health summary
+# Daily health summary (steps, calories, RHR, avg HR, stress, Body Battery, sleep)
 fit summary              # latest day
 fit summary 2026-03-15   # specific date
 fit summary --from 2026-03-01 --to 2026-03-15
 
-# Sleep and weight
+# Sleep, weight, and period averages
 fit sleep --from 2026-03-01
 fit weight
-
-# Aggregated stats by period
 fit stats --period week
 fit stats --period month --from 2026-01-01
 ```
 
-All commands support `--json` for structured output:
+Query and sync commands support `--json` for scripting (`fit raw *` always outputs JSON):
 
 ```bash
 fit activities list --type cycling --json | jq '.[].name'
 ```
 
-## Raw Data Access
-
-Three levels of data are available:
+### Raw data & SQL
 
 ```bash
-# Activity summary (Garmin API JSON)
+# Full Garmin API summary JSON for an activity
 fit raw activity 12345678
 
-# Per-second data from FIT file (HR, GPS, cadence, power, temperature, laps)
+# Per-second FIT records (HR, GPS, cadence, power, elevation, laps)
+# Automatically downloads and caches the FIT zip from Garmin if not present locally
 fit raw fit 12345678
 
-# Full daily health data (stats, HR, stress, body battery, HRV, sleep)
+# Full daily health API JSON (stats, heart rate curve, Body Battery, sleep, HRV)
 fit raw day 2026-03-15
 
-# Arbitrary SQL against the local database
+# Read-only SQL against local SQLite
 fit raw query "SELECT date, activity_type, duration_s, zone2_s FROM activities WHERE activity_type='cycling' ORDER BY date DESC LIMIT 10"
 ```
 
@@ -96,50 +122,51 @@ fit raw query "SELECT date, activity_type, duration_s, zone2_s FROM activities W
 
 | Command | Description |
 |---|---|
-| `fit init` | First-time setup — configure Garmin Personal API key |
-| `fit sync` | Sync data from Garmin Connect (`--full`, `--days`, `--since`, `--only`, `--no-fit`, `--force`, `--workers`) |
-| `fit config show` | View current configuration |
-| `fit config set KEY VALUE` | Set a config value (units, display_name) |
-| `fit activities list` | List activities with filters and aggregation |
-| `fit activities show ID` | Full detail for a single activity |
-| `fit summary [DATE]` | Daily health summary |
-| `fit sleep` | Sleep data |
-| `fit weight` | Weight and body composition |
-| `fit stats` | Aggregated daily averages by period |
-| `fit raw activity ID` | Raw API JSON for an activity |
-| `fit raw fit ID` | Parse FIT file as JSON (per-second records) |
-| `fit raw day DATE` | Raw API JSON for a day's health data |
-| `fit raw query SQL` | Run read-only SQL, returns JSON |
-| `fit install-skill` | Install the Claude Code skill |
+| `fit init` | Store and verify your Garmin Personal API key (`--api-key`, `--units`) |
+| `fit sync` | Sync from Garmin Connect (`--days`, `--full`, `--since`, `--only`, `--no-fit`, `--force`, `--workers`) |
+| `fit config show` | View current config and API key source (`env` / `keyring`) |
+| `fit config set KEY VALUE` | Set a config value (`display_name`, `units`) |
+| `fit activities list` | List or aggregate activities (`--type`, `--from`, `--to`, `--group-by`) |
+| `fit activities show ID` | Detailed metrics for a single activity |
+| `fit summary [DATE]` | Daily health summary (`--from`, `--to`) |
+| `fit sleep` | Sleep stages and durations |
+| `fit weight` | Weight and body composition history |
+| `fit stats` | Daily health averages by `week`, `month`, or `year` |
+| `fit raw activity ID` | Raw Garmin API JSON for an activity |
+| `fit raw fit ID` | Parse `.FIT` file as JSON (downloads lazily if missing) |
+| `fit raw day DATE` | Raw Garmin API JSON for a day's health metrics |
+| `fit raw query SQL` | Run read-only `SELECT` SQL, returns JSON |
+| `fit install-skill` | Install the `/fit` slash command for Claude Code |
 
-## Data Architecture
+*(Note: table output currently formats values in metric units; raw SQLite and JSON fields store Garmin's native metric units such as meters, seconds, m/s, °C, and kg.)*
 
-| Layer | What | Granularity |
-|---|---|---|
-| SQLite columns | Parsed summary fields | Per activity / per day |
-| `raw_json` | Complete Garmin API response | Per activity / per day |
-| FIT files | Binary activity data | Per second |
+## Local Storage
 
-Data is stored at `~/.garmin-cli/`:
-- `garmin.db` — SQLite database
-- `fit/` — FIT files (one zip per activity)
-- `config.json` — display name and units preference (no secrets)
+By default, data is stored in `~/.garmin-cli/` (override with the `FIT_DATA_DIR` environment variable, or pass `--db PATH` to query/sync a specific database):
 
-## Claude Code Skill
+| Path | Contents |
+|---|---|
+| `garmin.db` | SQLite database (WAL mode) with `activities`, `daily_summary`, `sleep`, `weight`, and `sync_state` |
+| `fit/<id>.zip` | Original binary `.FIT` archives downloaded from Garmin |
+| `config.json` | Non-secret preferences (`display_name`, `units`) |
+
+## Using with AI Agents
+
+Because all data is cached locally in SQLite and exposed as JSON, coding agents (Claude Code, Codex, Gemini CLI, etc.) can run instant multi-year analyses using `fit raw query` and `fit raw fit`.
+
+For Claude Code, install the bundled `/fit` skill:
 
 ```bash
 fit install-skill
 ```
 
-Then in Claude Code:
+Then ask questions like:
 
-```
+```text
 /fit how much zone 2 cycling did I do this month?
 /fit what's my resting HR trend over the last 3 months?
 /fit show me my HR curve from yesterday's run
 ```
-
-The skill teaches Claude the full database schema, all commands, and how to use `fit raw query` and `fit raw fit` for anything the built-in commands don't cover.
 
 ## License
 
